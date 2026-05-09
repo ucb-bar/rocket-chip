@@ -9,11 +9,13 @@
 
 module TestDriver;
 
+`ifdef DEBUG
   // v 5.022 silently drops $dumpoff/$dumpon when emitting C++.
   // wf_set_dumping is provided by sims/verilator/wf_main.cc and flips the
   // model's internal __Vm_dumping flag, which is the only effective way to
   // pause/resume the trace stream at runtime.
   import "DPI-C" function void wf_set_dumping(input bit en);
+`endif
 
   reg clock = 1'b0;
   reg reset = 1'b1;
@@ -81,11 +83,13 @@ module TestDriver;
     begin
       $dumpfile(vcdfile);
       $dumpvars(0, testHarness);
+`ifdef DEBUG
       // Start tracing disabled. The wf_active edge-detect block below
       // toggles it on/off based on the harness selective-waveform binder.
       // Builds without the binder default wf_active=1, so the very first
       // clock edge sees a 0->1 transition and turns dumping on.
       wf_set_dumping(1'b0);
+`endif
     end
 
 `ifdef FSDB
@@ -185,6 +189,7 @@ module TestDriver;
   // default), turning dumping back on. For binder builds, wf_active stays 0
   // until a window triggers, then the rising edge fires.
   wire wf_active;
+`ifdef DEBUG
   reg wf_active_d;
   always @(posedge clock) begin
     wf_active_d <= wf_active;
@@ -197,6 +202,7 @@ module TestDriver;
       wf_set_dumping(1'b0);
     end
   end
+`endif
 
   `MODEL testHarness(
     .clock(clock),
