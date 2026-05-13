@@ -107,7 +107,11 @@ trait HasNonDiplomaticTileParameters {
     val ie = if (tileParams.core.useRVE) "e" else "i"
     val m = if (tileParams.core.mulDiv.nonEmpty) "m" else ""
     val a = if (tileParams.core.useAtomics) "a" else ""
-    val f = if (tileParams.core.fpu.nonEmpty) "f" else ""
+    // Spec: "f" requires fLen >= 32 (single-precision hardware).  An FPU
+    // with fLen=16 (FP16-only — non-spec, used for minimal-area FPGA
+    // targets) has no FP32 hardware; the misa.F bit is also 0 in that
+    // case (see CSR.scala), so keep the DTS consistent.
+    val f = if (tileParams.core.fpu.nonEmpty && tileParams.core.fpu.get.fLen >= 32) "f" else ""
     val d = if (tileParams.core.fpu.nonEmpty && tileParams.core.fpu.get.fLen > 32) "d" else ""
     val c = if (tileParams.core.useCompressed) "c" else ""
     val b = if (tileParams.core.useBitmanip) "b" else ""
