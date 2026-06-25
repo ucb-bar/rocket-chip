@@ -1,13 +1,13 @@
 [submodule "dependencies/hardfloat"]
 	path = dependencies/hardfloat
-	url = git@github.com:ucb-chia/berkeley-hardfloat.git
+	url = https://github.com/ucb-bar/berkeley-hardfloat.git
 [submodule "dependencies/cde"]
 	path = dependencies/cde
-	url = git@github.com:ucb-chia/cde.git
+	url = https://github.com/chipsalliance/cde.git
 [submodule "dependencies/chisel"]
 	path = dependencies/chisel
-	url = git@github.com:ucb-chia/chisel.git
+	url = https://github.com/chipsalliance/chisel.git
 [submodule "dependencies/diplomacy"]
 	path = dependencies/diplomacy
-	url = git@github.com:ucb-chia/diplomacy.git
+	url = https://github.com/chipsalliance/diplomacy.git
 	branch = master
