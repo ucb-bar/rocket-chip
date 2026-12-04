@@ -50,6 +50,15 @@ trait CoreParams {
   val nL2TLBEntries: Int
   val nL2TLBWays: Int
   val nPTECacheEntries: Int
+  // TranslationReach (BOOM dcache_dtlb, DSE v2 iter 4): L2-TLB section for leaves one level above the base page
+  // (2 MiB pages under Sv39), looked up beside the base-page section; 0 = none (stock). Only BOOM overrides these.
+  def nL2TLBSuperpageEntries: Int = 0
+  def nL2TLBSuperpageWays: Int = 4
+  // ParallelWalk (BOOM memory_system, DSE v2 iter 16): leaf-PTE read slots in the PTW (0 = the stock blocking walker)
+  def nPTWLeafSlots: Int = 0
+  // WalkOverlap (BOOM dcache_dtlb, DSE v2 iter 34): a finished leaf slot completes (response + L2-TLB refill) in any
+  // cycle the walker FSM cannot respond or refill, not only while it is in s_ready (false = stock ParallelWalk)
+  def ptwEarlyGrant: Boolean = false
   val mtvecInit: Option[BigInt]
   val mtvecWritable: Boolean
   val traceHasWdata: Boolean

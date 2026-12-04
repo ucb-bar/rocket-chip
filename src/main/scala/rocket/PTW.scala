@@ -59,6 +59,10 @@ class PTWResp(implicit p: Parameters) extends CoreBundle()(p) {
   val homogeneous = Bool()
   val gpa = Valid(UInt(vaddrBits.W))
   val gpa_is_pte = Bool()
+  // ParallelWalk: the request's VPN (walks may complete out of order) and whether an SFENCE hit the walk (its result
+  // must not refill a TLB). Rocket's TLBs ignore both.
+  val vpn = UInt(vpnBits.W)
+  val stale = Bool()
 }
 
 /** IO between TLB and PTW
@@ -222,6 +226,10 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     val requestor = Flipped(Vec(n, new TLBPTWIO))
     /** to HellaCache */
     val mem = new HellaCacheIO
+    /** ParallelWalk: one HellaCache port per leaf slot (its leaf-PTE read) */
+    val leafMem = Vec(coreParams.nPTWLeafSlots, new HellaCacheIO)
+    /** BOOM TimingFwdRetryReg: requestor k's response of the next cycle (its valid and VPN), a cycle ahead */
+    val resp_next = Output(Vec(n, Valid(UInt(vpnBits.W))))
     /** to Core
       *
       * contains CSRs info and performance statistics
@@ -236,12 +244,20 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   val arb = Module(new Arbiter(Valid(new PTWReq), n))
   // use TLB req as arbitor's input
   arb.io.in <> io.requestor.map(_.req)
+  // ParallelWalk: a request whose VPN a leaf slot still walks waits for it (no two walks of a VPN, so no L2-TLB double
+  // refill), and slot activity keeps the gated clock running
+  val slot_dup  = WireDefault(false.B)
+  val slot_busy = WireDefault(false.B)
   // receive req only when s_ready and not in refill
-  arb.io.out.ready := (state === s_ready) && !l2_refill_wire
+  arb.io.out.ready := (state === s_ready) && !l2_refill_wire && !slot_dup
 
-  val resp_valid = RegNext(VecInit(Seq.fill(io.requestor.size)(false.B)))
+  // BOOM TimingFwdRetryReg: resp_valid's next value as a wire (the response logic below sets resp_valid_d where it set
+  // resp_valid; the register is unchanged), exported with the response VPN a cycle ahead as io.resp_next
+  val resp_valid_d = WireDefault(VecInit(Seq.fill(io.requestor.size)(false.B)))
+  val resp_valid = RegNext(resp_valid_d)
 
-  val clock_en = state =/= s_ready || l2_refill_wire || arb.io.out.valid || io.dpath.sfence.valid || io.dpath.customCSRs.disableDCacheClockGate
+  val clock_en = state =/= s_ready || l2_refill_wire || arb.io.out.valid || io.dpath.sfence.valid || io.dpath.customCSRs.disableDCacheClockGate ||
+                 slot_busy
   io.dpath.clock_enabled := usingVM.B && clock_en
   val gated_clock =
     if (!usingVM || !tileParams.dcache.get.clockGate) clock
@@ -396,7 +412,21 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     "PTE Cache Hit/Miss Performance Monitor Events are lower priority than L2TLB Hit event")
   // l2_refill happens when find the leaf pte
   val l2_refill = RegNext(false.B)
-  l2_refill_wire := l2_refill
+  // TranslationReach: the 2 MiB section refills (single-port SRAM) block lookups like the base-page section
+  val l2_sp_refill = RegNext(false.B)
+  // ParallelWalk: a leaf slot's completion, presented the cycle after its grant (sresp_*), with its base-page L2-TLB
+  // refill in that cycle (slot_refill; it blocks s0 lookups like the FSM's refills)
+  val nLeafSlots     = coreParams.nPTWLeafSlots
+  val slot_refill    = RegInit(false.B)
+  val sresp_valid    = RegInit(VecInit(Seq.fill(io.requestor.size)(false.B)))
+  val sresp_pte      = Reg(new PTE)
+  val sresp_vpn      = Reg(UInt(vpnBits.W))
+  val sresp_ae_ptw   = Reg(Bool())
+  val sresp_ae_final = Reg(Bool())
+  val sresp_pf       = Reg(Bool())
+  val sresp_homog    = Reg(Bool())
+  val sresp_stale    = Reg(Bool())
+  l2_refill_wire := l2_refill || l2_sp_refill || slot_refill
   io.dpath.perf.l2miss := false.B
   io.dpath.perf.l2hit := false.B
   // l2tlb
@@ -429,27 +459,38 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     r_valid_vec_q := r_valid_vec
     // replacement way
     r_l2_plru_way := (if (coreParams.nL2TLBWays > 1) l2_plru.way(r_idx) else 0.U)
+    // ParallelWalk: a leaf slot's completion refills too (sresp_*; never in an FSM refill cycle): its set and tag from its
+    // VPN, its victim from the set's current valid bits and PLRU state. One write port serves both refills.
+    val (s_tag, s_idx) = Split(Cat(false.B, sresp_vpn(maxSVAddrBits-pgIdxBits-1, 0)), idxBits)
+    val s_valid_vec = valid.map(_(s_idx)).asUInt
+    val s_plru_way  = (if (coreParams.nL2TLBWays > 1) l2_plru.way(s_idx) else 0.U)
+    assert(!(slot_refill && l2_refill), "ParallelWalk: a slot refill never meets an FSM refill")
     // refill with r_pte(leaf pte)
-    when (l2_refill && !invalidated) {
+    when ((l2_refill && !invalidated) || slot_refill) {
+      val w_slot  = slot_refill
+      val w_pte   = Mux(w_slot, sresp_pte, r_pte)
+      val w_idx   = Mux(w_slot, s_idx, r_idx)
+      val w_valid = Mux(w_slot, s_valid_vec, r_valid_vec_q)
+      val w_plru  = Mux(w_slot, s_plru_way, r_l2_plru_way)
       val entry = Wire(new L2TLBEntry(nL2TLBSets))
-      entry.ppn := r_pte.ppn
-      entry.d := r_pte.d
-      entry.a := r_pte.a
-      entry.u := r_pte.u
-      entry.x := r_pte.x
-      entry.w := r_pte.w
-      entry.r := r_pte.r
-      entry.tag := r_tag
+      entry.ppn := w_pte.ppn
+      entry.d := w_pte.d
+      entry.a := w_pte.a
+      entry.u := w_pte.u
+      entry.x := w_pte.x
+      entry.w := w_pte.w
+      entry.r := w_pte.r
+      entry.tag := Mux(w_slot, s_tag, r_tag)
       // if all the way are valid, use plru to select one way to be replaced,
       // otherwise use PriorityEncoderOH to select one
-      val wmask = if (coreParams.nL2TLBWays > 1) Mux(r_valid_vec_q.andR, UIntToOH(r_l2_plru_way, coreParams.nL2TLBWays), PriorityEncoderOH(~r_valid_vec_q)) else 1.U(1.W)
-      ram.write(r_idx, VecInit(Seq.fill(coreParams.nL2TLBWays)(code.encode(entry.asUInt))), wmask.asBools)
+      val wmask = if (coreParams.nL2TLBWays > 1) Mux(w_valid.andR, UIntToOH(w_plru, coreParams.nL2TLBWays), PriorityEncoderOH(~w_valid)) else 1.U(1.W)
+      ram.write(w_idx, VecInit(Seq.fill(coreParams.nL2TLBWays)(code.encode(entry.asUInt))), wmask.asBools)
 
-      val mask = UIntToOH(r_idx)
+      val mask = UIntToOH(w_idx)
       for (way <- 0 until coreParams.nL2TLBWays) {
         when (wmask(way)) {
           valid(way) := valid(way) | mask
-          g(way) := Mux(r_pte.g, g(way) | mask, g(way) & ~mask)
+          g(way) := Mux(w_pte.g, g(way) | mask, g(way) & ~mask)
         }
       }
     }
@@ -507,12 +548,131 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     (s2_hit, s2_error, s2_pte, Some(ram))
   }
 
+  // TranslationReach: L2-TLB section for leaves one level above the base page (count === pgLevels-2, 2 MiB pages
+  // under Sv39), nL2TLBSuperpageEntries entries, nL2TLBSuperpageWays-way set-associative, indexed and tagged by the
+  // VPN without its pgLevelBits base-page bits. It mirrors the base-page section above: looked up in parallel in the
+  // same s0/s1/s2 SRAM pipeline, refilled from r_pte the cycle after a successful walk ends on such a leaf, cleared
+  // by SFENCE the same way. A parity error is a miss (the walk continues). A base-page hit wins over it; its hit
+  // answers with level pgLevels-2, so the L1 TLB inserts a superpage entry exactly as after a walk.
+  val (l2_sp_hit, l2_sp_pte) = if (coreParams.nL2TLBSuperpageEntries == 0 || !usingVM) (false.B, WireDefault(0.U.asTypeOf(new PTE))) else {
+    val code = new ParityCode
+    val spWays = coreParams.nL2TLBSuperpageWays
+    require(isPow2(coreParams.nL2TLBSuperpageEntries))
+    require(isPow2(spWays))
+    require(coreParams.nL2TLBSuperpageEntries >= spWays)
+    require(pgLevels >= 2)
+    val spSets = coreParams.nL2TLBSuperpageEntries / spWays
+    require(isPow2(spSets))
+    val spIdxBits = log2Ceil(spSets)
+    // tag = VPN bits above pgLevelBits + spIdxBits (the entry's idxBits covers the base-page bits and the set index)
+    def spEntry = new L2TLBEntry(spSets << pgLevelBits)
+
+    val sp_plru = new SetAssocLRU(spSets, spWays, "plru")
+
+    val sp_ram = DescribedSRAM(
+      name = "l2_sp_tlb_ram",
+      desc = "L2 TLB superpage section",
+      size = spSets,
+      data = Vec(spWays, UInt(code.width(spEntry.getWidth).W))
+    )
+
+    val sp_g = Reg(Vec(spWays, UInt(spSets.W)))
+    val sp_valid = RegInit(VecInit(Seq.fill(spWays)(0.U(spSets.W))))
+    // use r_req to construct tag
+    val (sp_r_tag, sp_r_idx) = Split(Cat(r_req.vstage1, r_req.addr(maxSVAddrBits-pgIdxBits-1, pgLevelBits)), spIdxBits)
+    val sp_r_valid_vec = sp_valid.map(_(sp_r_idx)).asUInt
+    val sp_r_valid_vec_q = Reg(UInt(spWays.W))
+    val sp_r_plru_way = Reg(UInt(log2Ceil(spWays max 1).W))
+    sp_r_valid_vec_q := sp_r_valid_vec
+    // replacement way
+    sp_r_plru_way := (if (spWays > 1) sp_plru.way(sp_r_idx) else 0.U)
+    // refill with r_pte (leaf pte one level above the base page)
+    when (l2_sp_refill && !invalidated) {
+      val entry = Wire(spEntry)
+      entry.ppn := r_pte.ppn
+      entry.d := r_pte.d
+      entry.a := r_pte.a
+      entry.u := r_pte.u
+      entry.x := r_pte.x
+      entry.w := r_pte.w
+      entry.r := r_pte.r
+      entry.tag := sp_r_tag
+      val wmask = if (spWays > 1) Mux(sp_r_valid_vec_q.andR, UIntToOH(sp_r_plru_way, spWays), PriorityEncoderOH(~sp_r_valid_vec_q)) else 1.U(1.W)
+      sp_ram.write(sp_r_idx, VecInit(Seq.fill(spWays)(code.encode(entry.asUInt))), wmask.asBools)
+
+      val mask = UIntToOH(sp_r_idx)
+      for (way <- 0 until spWays) {
+        when (wmask(way)) {
+          sp_valid(way) := sp_valid(way) | mask
+          sp_g(way) := Mux(r_pte.g, sp_g(way) | mask, sp_g(way) & ~mask)
+        }
+      }
+    }
+    // sfence happens
+    when (io.dpath.sfence.valid) {
+      val hg = usingHypervisor.B && io.dpath.sfence.bits.hg
+      for (way <- 0 until spWays) {
+        sp_valid(way) :=
+          Mux(!hg && io.dpath.sfence.bits.rs1, sp_valid(way) & ~UIntToOH(io.dpath.sfence.bits.addr(spIdxBits+pgLevelBits+pgIdxBits-1, pgLevelBits+pgIdxBits)),
+          Mux(!hg && io.dpath.sfence.bits.rs2, sp_valid(way) & sp_g(way),
+          0.U))
+      }
+    }
+
+    val sp_s0_valid = !l2_refill_wire && arb.io.out.fire
+    val sp_s0_suitable = arb.io.out.bits.bits.vstage1 === arb.io.out.bits.bits.stage2 && !arb.io.out.bits.bits.need_gpa
+    val sp_s1_valid = RegNext(sp_s0_valid && sp_s0_suitable && arb.io.out.bits.valid)
+    val sp_s2_valid = RegNext(sp_s1_valid)
+    // read from tlb idx
+    val sp_s1_rdata = sp_ram.read(arb.io.out.bits.bits.addr(pgLevelBits+spIdxBits-1, pgLevelBits), sp_s0_valid)
+    val sp_s2_rdata = sp_s1_rdata.map(s1_rdway => code.decode(RegEnable(s1_rdway, sp_s1_valid)))
+    val sp_s2_valid_vec = RegEnable(sp_r_valid_vec, sp_s1_valid)
+    val sp_s2_g_vec = RegEnable(VecInit(sp_g.map(_(sp_r_idx))), sp_s1_valid)
+    val sp_s2_error = (0 until spWays).map(way => sp_s2_valid_vec(way) && sp_s2_rdata(way).error).orR
+    when (sp_s2_valid && sp_s2_error) { sp_valid.foreach { _ := 0.U }}
+    // decode
+    val sp_s2_entry_vec = sp_s2_rdata.map(_.uncorrected.asTypeOf(spEntry))
+    val sp_s2_hit_vec = (0 until spWays).map(way => sp_s2_valid_vec(way) && (sp_r_tag === sp_s2_entry_vec(way).tag))
+    val sp_s2_hit = sp_s2_valid && sp_s2_hit_vec.orR && !sp_s2_error
+    when (sp_s2_hit) {
+      sp_plru.access(sp_r_idx, OHToUInt(sp_s2_hit_vec))
+      assert(PopCount(sp_s2_hit_vec) === 1.U, "L2 TLB superpage section multi-hit")
+    }
+
+    val sp_s2_pte = Wire(new PTE)
+    val sp_s2_hit_entry = Mux1H(sp_s2_hit_vec, sp_s2_entry_vec)
+    sp_s2_pte.ppn := sp_s2_hit_entry.ppn
+    sp_s2_pte.d := sp_s2_hit_entry.d
+    sp_s2_pte.a := sp_s2_hit_entry.a
+    sp_s2_pte.g := Mux1H(sp_s2_hit_vec, sp_s2_g_vec)
+    sp_s2_pte.u := sp_s2_hit_entry.u
+    sp_s2_pte.x := sp_s2_hit_entry.x
+    sp_s2_pte.w := sp_s2_hit_entry.w
+    sp_s2_pte.r := sp_s2_hit_entry.r
+    sp_s2_pte.v := true.B
+    sp_s2_pte.reserved_for_future := 0.U
+    sp_s2_pte.reserved_for_software := 0.U
+
+    // a base-page hit (even one with a parity error, which re-walks) wins
+    val sp_hit = sp_s2_hit && !l2_hit
+    // perf: l2hit / l2miss cover both sections, so l2miss still means "this request walked"
+    when (sp_hit) {
+      io.dpath.perf.l2hit := true.B
+      io.dpath.perf.l2miss := false.B
+    }
+    (sp_hit, sp_s2_pte)
+  }
+
   // if SFENCE occurs during walk, don't refill PTE cache or L2 TLB until next walk
   invalidated := io.dpath.sfence.valid || (invalidated && state =/= s_ready)
   // mem request
   io.mem.keep_clock_enabled := false.B
 
-  io.mem.req.valid := state === s_req || state === s_dummy1
+  // ParallelWalk: the leaf-PTE read of a plain walk goes to a free slot's port instead (leaf_handoff, below)
+  val leaf_handoff = WireDefault(false.B)
+  val leaf_handoff_ready = WireDefault(false.B)
+  val handed_off = RegInit(false.B) // the s_wait1 read is a slot's (its leaf read was handed off in s_req)
+  io.mem.req.valid := (state === s_req || state === s_dummy1) && !leaf_handoff
   io.mem.req.bits.phys := true.B
   io.mem.req.bits.cmd  := M_XRD
   io.mem.req.bits.size := log2Ceil(xLen/8).U
@@ -528,7 +688,7 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   io.mem.req.bits.data := DontCare
   io.mem.req.bits.mask := DontCare
 
-  io.mem.s1_kill := l2_hit || (state =/= s_wait1) || resp_gf
+  io.mem.s1_kill := l2_hit || l2_sp_hit || (state =/= s_wait1) || resp_gf // TranslationReach: l2_sp_hit
   io.mem.s1_data := DontCare
   io.mem.s2_kill := false.B
 
@@ -549,6 +709,9 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   val homogeneous = pmaHomogeneous && pmpHomogeneous
   // response to tlb
   for (i <- 0 until io.requestor.size) {
+    // the walker sets resp_valid_d only outside s_ready, so r_req (written in s_ready) is the next response's VPN
+    io.resp_next(i).valid := resp_valid_d(i)
+    io.resp_next(i).bits  := r_req.addr
     io.requestor(i).resp.valid := resp_valid(i)
     io.requestor(i).resp.bits.ae_ptw := resp_ae_ptw
     io.requestor(i).resp.bits.ae_final := resp_ae_final
@@ -576,6 +739,8 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         r_req.addr,
       )
     io.requestor(i).resp.bits.gpa_is_pte := !stage2_final
+    io.requestor(i).resp.bits.vpn := r_req.addr      // ParallelWalk
+    io.requestor(i).resp.bits.stale := invalidated   // ParallelWalk
     io.requestor(i).ptbr := io.dpath.ptbr
     io.requestor(i).hgatp := io.dpath.hgatp
     io.requestor(i).vsatp := io.dpath.vsatp
@@ -635,16 +800,19 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         count := count + 1.U
         pte_hit := true.B
       }.otherwise {
-        next_state := Mux(io.mem.req.ready, s_wait1, s_req)
+        next_state := Mux(Mux(leaf_handoff, leaf_handoff_ready, io.mem.req.ready), s_wait1, s_req) // ParallelWalk
       }
       when(resp_gf) {
         next_state := s_ready
-        resp_valid(r_req_dest) := true.B
+        resp_valid_d(r_req_dest) := true.B
       }
     }
     is (s_wait1) {
       // This Mux is for the l2_error case; the l2_hit && !l2_error case is overriden below
-      next_state := Mux(l2_hit, s_req, s_wait2)
+      next_state := Mux(l2_hit || l2_sp_hit, s_req, s_wait2) // TranslationReach: an l2_sp_hit is overridden below too
+      // ParallelWalk: the leaf read went to a slot (handed_off): unless the L2 TLB answered (that kills the slot's read),
+      // the slot finishes the walk and the FSM takes the next request
+      when (handed_off && !(l2_hit || l2_sp_hit)) { next_state := s_ready }
     }
     is (s_wait2) {
       next_state := s_wait3
@@ -652,12 +820,12 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
       when (io.mem.s2_xcpt.ae.ld) {
         resp_ae_ptw := true.B
         next_state := s_ready
-        resp_valid(r_req_dest) := true.B
+        resp_valid_d(r_req_dest) := true.B
       }
     }
     is (s_fragment_superpage) {
       next_state := s_ready
-      resp_valid(r_req_dest) := true.B
+      resp_valid_d(r_req_dest) := true.B
       when (!homogeneous) {
         count := (pgLevels-1).U
         resp_fragmented_superpage := true.B
@@ -679,6 +847,8 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   r_pte := OptimizationBarrier(
     // l2tlb hit->find a leaf PTE(l2_pte), respond to L1TLB
     Mux(l2_hit && !l2_error && !resp_gf, l2_pte,
+    // TranslationReach: 2 MiB section hit -> its leaf PTE (count := pgLevels-2 below)
+    Mux(l2_sp_hit && !resp_gf, l2_sp_pte,
     // S2 PTE cache hit -> proceed to the next level of walking, update the r_pte with hgatp
     Mux(state === s_req && stage2_pte_cache_hit, makeHypervisorRootPTE(r_hgatp, stage2_pte_cache_data, l2_pte),
     // pte cache hit->find a non-leaf PTE(pte_cache),continue to request mem
@@ -691,13 +861,20 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     Mux(state === s_fragment_superpage && !homogeneous && count =/= (pgLevels - 1).U, makePTE(makeFragmentedSuperpagePPN(r_pte.ppn)(count), r_pte),
     // when tlb request come->request mem, use root address in satp(or vsatp,hgatp)
     Mux(arb.io.out.fire, Mux(arb.io.out.bits.bits.stage2, makeHypervisorRootPTE(io.dpath.hgatp, io.dpath.vsatp.ppn, r_pte), makePTE(satp.ppn, r_pte)),
-    r_pte))))))))
+    r_pte)))))))))
 
   when (l2_hit && !l2_error && !resp_gf) {
     assert(state === s_req || state === s_wait1)
     next_state := s_ready
-    resp_valid(r_req_dest) := true.B
+    resp_valid_d(r_req_dest) := true.B
     count := (pgLevels-1).U
+  }
+  // TranslationReach: a 2 MiB section hit answers like a walk that ended on a leaf one level above the base page
+  when (l2_sp_hit && !resp_gf) {
+    assert(state === s_req || state === s_wait1)
+    next_state := s_ready
+    resp_valid_d(r_req_dest) := true.B
+    count := (pgLevels-2).U
   }
   when (mem_resp_valid) {
     assert(state === s_wait3)
@@ -733,13 +910,17 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         l2_refill := success && count === (pgLevels-1).U && !r_req.need_gpa &&
           (!r_req.vstage1 && !r_req.stage2 ||
            do_both_stages && aux_count === (pgLevels-1).U && pte.isFullPerm())
+        // TranslationReach: a leaf one level above the base page refills the 2 MiB section
+        if (coreParams.nL2TLBSuperpageEntries > 0 && usingVM && pgLevels >= 2) {
+          l2_sp_refill := success && count === (pgLevels-2).U && !r_req.need_gpa && !r_req.vstage1 && !r_req.stage2
+        }
         count := max_count
 
         when (success && pageGranularityPMPs.B && !(count === (pgLevels-1).U && (!do_both_stages || aux_count === (pgLevels-1).U))) {
           next_state := s_fragment_superpage
         }.otherwise {
           next_state := s_ready
-          resp_valid(r_req_dest) := true.B
+          resp_valid_d(r_req_dest) := true.B
         }
 
         resp_ae_ptw := ae && ((count < (pgLevels-1).U && pte.table()) || (do_both_stages && !stage2_final))
@@ -780,6 +961,186 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   ccover(mem_resp_valid && count === (pgLevels-1).U && pte.table(), s"TOO_DEEP", s"page table too deep")
   ccover(io.mem.s2_nack, "NACK", "D$ nacked page-table access")
   ccover(state === s_wait2 && io.mem.s2_xcpt.ae.ld, "AE", "access exception while walking page table")
+
+  // ---- ParallelWalk: leaf slots --------------------------------------------------------------------------------------
+  // A plain walk (no stage 2, no GPA) whose last-level PTE read the FSM issues in s_req hands that read to a free slot:
+  // the slot's port carries the same request and the FSM moves to s_wait1 as before. There the slot's s1_kill is the
+  // FSM's (an L2-TLB hit kills it and the FSM answers as before); otherwise the slot owns the walk and the FSM returns to
+  // s_ready for the next request. The slot follows the FSM's read protocol on its own port (re-issue on s2_nack, access
+  // exception on s2_xcpt, response data), then completes the walk exactly as the FSM's leaf path would: response and
+  // base-page L2-TLB refill, one slot per cycle, only while the FSM is in s_ready (WalkOverlap: or in a cycle the FSM
+  // can neither respond nor refill; never with an FSM response or refill), presented a cycle later from sresp_*. SFENCE marks in-flight slots stale (no refill; the TLBs see
+  // resp.stale). Slots never refill the PTE cache or the 2 MiB section; with no slot free the FSM reads itself.
+  if (nLeafSlots > 0) {
+    val q_idle :: q_wait1 :: q_wait2 :: q_wait3 :: q_reissue :: q_done :: Nil = Enum(6)
+    val sl_phase = RegInit(VecInit(Seq.fill(nLeafSlots)(q_idle)))
+    val sl_first = Reg(Vec(nLeafSlots, Bool()))
+    val sl_req   = Reg(Vec(nLeafSlots, new PTWReq))
+    val sl_dest  = Reg(Vec(nLeafSlots, chiselTypeOf(arb.io.chosen)))
+    val sl_addr  = Reg(Vec(nLeafSlots, chiselTypeOf(pte_addr)))
+    val sl_tpte  = Reg(Vec(nLeafSlots, new PTE))
+    val sl_data  = Reg(Vec(nLeafSlots, UInt(xLen.W)))
+    val sl_xcpt  = Reg(Vec(nLeafSlots, Bool()))
+    val sl_inval = Reg(Vec(nLeafSlots, Bool()))
+    val sl_busy  = VecInit(sl_phase.map(_ =/= q_idle))
+    val free_oh  = PriorityEncoderOH(sl_busy.map(!_))
+
+    leaf_handoff := state === s_req && !sl_busy.asUInt.andR && count === (pgLevels-1).U &&
+                    !r_req.vstage1 && !r_req.stage2 && !r_req.need_gpa &&
+                    !pte_cache_hit && !stage2_pte_cache_hit && !resp_gf
+    leaf_handoff_ready := Mux1H(free_oh, io.leafMem.map(_.req.ready))
+    when (leaf_handoff && leaf_handoff_ready) {
+      handed_off := true.B
+    } .elsewhen (state === s_wait1) {
+      handed_off := false.B
+    }
+
+    for (i <- 0 until nLeafSlots) {
+      val lm          = io.leafMem(i)
+      val first_issue = leaf_handoff && free_oh(i)
+      val reissue     = sl_phase(i) === q_reissue
+      val rd_addr     = Mux(reissue, sl_addr(i), pte_addr)
+      lm.keep_clock_enabled := false.B
+      lm.req.valid          := first_issue || reissue
+      lm.req.bits           := DontCare
+      lm.req.bits.phys      := true.B
+      lm.req.bits.cmd       := M_XRD
+      lm.req.bits.size      := log2Ceil(xLen/8).U
+      lm.req.bits.signed    := false.B
+      lm.req.bits.addr      := rd_addr
+      lm.req.bits.idx.foreach(_ := rd_addr)
+      lm.req.bits.dprv      := PRV.S.U // PTW accesses are S-mode by definition
+      lm.req.bits.dv        := false.B
+      lm.req.bits.no_resp   := false.B
+      // the first issue's s1 is the FSM's s_wait1: the FSM's kill (an L2-TLB hit answers the walk instead)
+      lm.s1_kill := sl_phase(i) === q_wait1 && sl_first(i) && (l2_hit || l2_sp_hit || resp_gf)
+      lm.s1_data := DontCare
+      lm.s2_kill := false.B
+      lm.uncached_resp.foreach(_.ready := true.B)
+      val lm_resp_valid = lm.resp.valid || lm.uncached_resp.map(_.valid).getOrElse(false.B)
+      val lm_resp_data  = Mux(lm.resp.valid, lm.resp.bits.data, lm.uncached_resp.map(_.bits.data).getOrElse(0.U))
+
+      when (first_issue && lm.req.ready) {
+        sl_phase(i) := q_wait1
+        sl_first(i) := true.B
+        sl_req(i)   := r_req
+        sl_dest(i)  := r_req_dest
+        sl_addr(i)  := pte_addr
+        sl_tpte(i)  := r_pte
+        sl_xcpt(i)  := false.B
+        sl_inval(i) := invalidated || io.dpath.sfence.valid
+      }
+      when (reissue && lm.req.ready) {
+        sl_phase(i) := q_wait1
+        sl_first(i) := false.B
+      }
+      when (sl_phase(i) === q_wait1) {
+        sl_phase(i) := Mux(lm.s1_kill, q_idle, q_wait2)
+      }
+      when (sl_phase(i) === q_wait2) {
+        when (lm.s2_nack) {
+          sl_phase(i) := q_reissue
+        } .elsewhen (lm.s2_xcpt.ae.ld) {
+          sl_xcpt(i)  := true.B
+          sl_phase(i) := q_done
+        } .elsewhen (lm_resp_valid) {
+          sl_data(i)  := lm_resp_data
+          sl_phase(i) := q_done
+        } .otherwise {
+          sl_phase(i) := q_wait3
+        }
+      }
+      when (sl_phase(i) === q_wait3 && lm_resp_valid) {
+        sl_data(i)  := lm_resp_data
+        sl_phase(i) := q_done
+      }
+      when (io.dpath.sfence.valid && sl_busy(i)) { sl_inval(i) := true.B }
+    }
+
+    // completion: the lowest finished slot, while the FSM is idle; the FSM's leaf path at count = pgLevels-1, stage 1
+    val done_vec  = VecInit(sl_phase.map(_ === q_done))
+    // WalkOverlap (ptwEarlyGrant): also in the cycles the FSM can neither set resp_valid_d nor schedule an L2-TLB refill
+    // (so one completion per cycle and one refill write still hold): s_req / s_wait1 while no lookup is in its result
+    // stage (lk_s2 over-approximates s2_valid / sp_s2_valid: a lookup starts only on an arbiter fire, which needs
+    // !l2_refill_wire) and without a GPA fault (resp_gf answers in s_req), and s_wait3 without the FSM's PTE response
+    // (its leaf answer / refill). All terms are registers. A slot refill can then land while the FSM walks another VPN
+    // (slot_dup excludes the same VPN); the FSM's lookup read the SRAM before and compares registered data and valid
+    // bits, and its own later refill picks its victim from the registered r_valid_vec_q / r_l2_plru_way (at worst it
+    // overwrites the slot's new entry: a lost entry, never a wrong one).
+    val lk_s1     = RegNext(arb.io.out.fire, false.B)
+    val lk_s2     = RegNext(lk_s1, false.B)
+    val fsm_quiet = state === s_ready ||
+                    ((state === s_req || state === s_wait1) && !lk_s2 && !resp_gf) ||
+                    (state === s_wait3 && !mem_resp_valid)
+    val grant     = done_vec.asUInt.orR && (if (coreParams.ptwEarlyGrant) fsm_quiet else state === s_ready)
+    val goh       = PriorityEncoderOH(done_vec)
+    val g_data    = Mux1H(goh, sl_data)
+    val g_xcpt    = Mux1H(goh, sl_xcpt)
+    val g_inval   = Mux1H(goh, sl_inval)
+    val g_req     = Mux1H(goh, sl_req)
+    val g_dest    = Mux1H(goh, sl_dest)
+    val g_tpte    = Mux1H(goh, sl_tpte)
+    val g_tmp     = g_data.asTypeOf(new PTE())
+    val g_pte     = WireDefault(g_tmp)
+    g_pte.ppn    := g_tmp.ppn(ppnBits.min(g_tmp.ppn.getWidth)-1, 0)
+    val g_invalid_paddr = (g_tmp.ppn >> ppnBits) =/= 0.U
+    val g_ae      = g_pte.v && g_invalid_paddr
+    val g_pf      = g_pte.v && g_pte.reserved_for_future =/= 0.U
+    val g_success = g_pte.v && !g_ae && !g_pf
+    // an access exception on the PTE read answers with the walk's last table PTE, as the FSM's r_pte then is
+    val g_rpte    = Mux(g_xcpt, g_tpte, g_pte)
+    val g_pma     = if (pageGranularityPMPs) true.B
+                    else TLBPageLookup(edge.manager.managers, xLen, p(CacheBlockBytes), BigInt(1) << pgIdxBits, xLen/8)(g_rpte.ppn << pgIdxBits).homogeneous
+    val g_pmp     = new PMPHomogeneityChecker(io.dpath.pmp).apply(g_rpte.ppn << pgIdxBits, (pgLevels-1).U)
+
+    for (k <- 0 until io.requestor.size) { sresp_valid(k) := grant && g_dest === k.U }
+    // BOOM TimingFwdRetryReg: a slot completion granted now answers next cycle with g_req's VPN (grant is never in a
+    // cycle where the walker sets resp_valid_d: s_ready, or WalkOverlap's quiet FSM cycles)
+    for (k <- 0 until io.requestor.size) {
+      io.resp_next(k).valid := resp_valid_d(k) || (grant && g_dest === k.U)
+      io.resp_next(k).bits  := Mux(grant, g_req.addr, r_req.addr)
+    }
+    slot_refill := grant && !g_xcpt && g_success && !g_inval && !io.dpath.sfence.valid
+    when (grant) {
+      sresp_pte      := g_rpte
+      sresp_vpn      := g_req.addr
+      sresp_ae_ptw   := g_xcpt
+      sresp_ae_final := !g_xcpt && g_ae && g_pte.leaf()
+      sresp_pf       := !g_xcpt && g_pf
+      sresp_homog    := (g_pma && g_pmp) || pageGranularityPMPs.B
+      sresp_stale    := g_inval || io.dpath.sfence.valid
+      for (i <- 0 until nLeafSlots) { when (goh(i)) { sl_phase(i) := q_idle } }
+    }
+
+    // the response port: a slot completion (registered), never in an FSM response cycle
+    val sresp_any = sresp_valid.asUInt.orR
+    for (k <- 0 until io.requestor.size) {
+      io.requestor(k).resp.valid := resp_valid(k) || sresp_valid(k)
+      when (sresp_any) {
+        io.requestor(k).resp.bits.ae_ptw := sresp_ae_ptw
+        io.requestor(k).resp.bits.ae_final := sresp_ae_final
+        io.requestor(k).resp.bits.pf := sresp_pf
+        io.requestor(k).resp.bits.gf := false.B
+        io.requestor(k).resp.bits.hr := true.B
+        io.requestor(k).resp.bits.hw := true.B
+        io.requestor(k).resp.bits.hx := true.B
+        io.requestor(k).resp.bits.pte := sresp_pte
+        io.requestor(k).resp.bits.level := (pgLevels-1).U
+        io.requestor(k).resp.bits.homogeneous := sresp_homog
+        io.requestor(k).resp.bits.fragmented_superpage := false.B
+        io.requestor(k).resp.bits.gpa.valid := false.B
+        io.requestor(k).resp.bits.gpa_is_pte := true.B
+        io.requestor(k).resp.bits.vpn := sresp_vpn
+        io.requestor(k).resp.bits.stale := sresp_stale
+      }
+    }
+    assert(!(resp_valid.asUInt.orR && sresp_any), "ParallelWalk: one walk completes per cycle")
+    assert(!(slot_refill && l2_sp_refill), "WalkOverlap: a slot refill never meets a 2 MiB section refill")
+    assert(!(grant && resp_valid_d.asUInt.orR), "WalkOverlap: a slot grant never meets an FSM response")
+
+    slot_dup  := (0 until nLeafSlots).map(i => sl_busy(i) && sl_req(i).addr === arb.io.out.bits.bits.addr).reduce(_||_)
+    slot_busy := sl_busy.asUInt.orR || sresp_any || slot_refill
+  }
 
   } // leaving gated-clock domain
 

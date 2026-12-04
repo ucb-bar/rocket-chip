@@ -12,7 +12,7 @@ import org.chipsalliance.diplomacy.lazymodule._
 import freechips.rocketchip.amba.axi4.{
   AXI4SlaveNode, AXI4SlavePortParameters, AXI4SlaveParameters, AXI4UserYanker, AXI4Buffer,
   AXI4Deinterleaver, AXI4IdIndexer, AXI4MasterNode, AXI4MasterPortParameters, AXI4ToTL,
-  AXI4Fragmenter, AXI4MasterParameters
+  AXI4Fragmenter, AXI4MasterParameters, AXI4IdPool
 }
 import freechips.rocketchip.diplomacy.{
   AddressSet, RegionType, TransferSizes, IdRange, BufferParams
@@ -45,6 +45,8 @@ case class SlavePortParams(beatBytes: Int, idBits: Int, sourceBits: Int)
 case class MemoryPortParams(master: MasterPortParams, nMemoryChannels: Int, incohBase: Option[BigInt] = None)
 
 case object ExtMem extends Field[Option[MemoryPortParams]](None)
+// MemIdPool (struct design, memory_system): AXI4IdPool instead of AXI4IdIndexer on the AXI4 memory port
+case object MemPortIdPool extends Field[Boolean](false)
 case object ExtBus extends Field[Option[MasterPortParams]](None)
 case object ExtIn extends Field[Option[SlavePortParams]](None)
 
@@ -108,7 +110,7 @@ trait CanHaveMasterAXI4MemPort { this: BaseSubsystem =>
       // Disable monitors on this connection since the class with this trait (i.e. DigitalTop) doesn't provide an
       // implicit clock for the monitor.
       (DisableMonitors { implicit p => memAXI4Node := AXI4UserYanker() }
-        := AXI4IdIndexer(idBits)
+        := (if (p(MemPortIdPool)) AXI4IdPool(idBits) else AXI4IdIndexer(idBits))   // MemIdPool
         := TLToAXI4()
         := TLWidthWidget(mbus.beatBytes)
         := mem_bypass_xbar
