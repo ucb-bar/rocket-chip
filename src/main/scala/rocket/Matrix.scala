@@ -96,7 +96,10 @@ object MatrixConfig {
     * (matching real Zvt), and any nonzero tm/tk come from the sf.msettm/sf.msettk
     * that must follow.
     */
-  def msetmtypeNewType(rs1: UInt, rs2: UInt): UInt = (rs1(1, 0) << 9) | rs2(8, 0)
+  def msetmtypeNewType(rs1: UInt, rs2: UInt)(implicit p: Parameters): UInt = {
+    val lo = 9 + p(VTypeFmtBits) // rs2 also carries fmt_hi, above altfmt
+    (rs1(1, 0) << lo) | rs2.pad(lo)(lo - 1, 0)
+  }
 
   /** Returns true if inst is sf.msetmtypei. */
   def isMsetmtypei(inst: UInt): Bool = MatrixInstructions.SF_MSETMTYPEI === inst
@@ -110,7 +113,7 @@ object MatrixConfig {
     * altfmt (I-imm bit[8]). Reconstructs the equivalent rs1/rs2 operands and
     * reuses msetmtypeNewType so the two instructions can't drift apart.
     */
-  def msetmtypeiNewType(inst: UInt): UInt = {
+  def msetmtypeiNewType(inst: UInt)(implicit p: Parameters): UInt = {
     val mtwiden = inst(16, 15)
     val vsew2 = inst(24, 23)
     val altfmt = inst(28)
