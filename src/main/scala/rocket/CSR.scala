@@ -5,7 +5,7 @@ package freechips.rocketchip.rocket
 
 import chisel3._
 import chisel3.util.{BitPat, Cat, Fill, Mux1H, PopCount, PriorityMux, RegEnable, UIntToOH, Valid, log2Ceil, log2Up}
-import org.chipsalliance.cde.config.Parameters
+import org.chipsalliance.cde.config.{Field, Parameters}
 import freechips.rocketchip.devices.debug.DebugModuleKey
 import freechips.rocketchip.tile._
 import freechips.rocketchip.util._
@@ -360,14 +360,21 @@ object VType {
     VType.fromUInt(vtype, true).vl(avl, currentVL, useCurrentVL, useMax, useZero)
 }
 
+// Bits of vtype above altfmt (bit 8) that the vector unit gives a meaning to,
+// as an element-format code with altfmt: fmt = fmt_hi ## altfmt. With 0, every
+// bit above altfmt stays reserved, and setting one makes vtype illegal (vill).
+case object VTypeFmtBits extends Field[Int](0)
+
 class VType(implicit p: Parameters) extends CoreBundle {
   val vill = Bool()
-  val reserved = UInt((xLen - 31).W)
+  val reserved = UInt((xLen - 31 - p(VTypeFmtBits)).W)
   // Matrix (Xsfmm/VME) fields, in bits that are reserved in the base V extension
+  // (bit positions for VTypeFmtBits = 0; fmt_hi shifts them up)
   val tm = UInt(14.W)          // [29:16]
   val reserved_tk = UInt(2.W)  // [15:14]
   val tk = UInt(3.W)           // [13:11]
   val vtwiden = UInt(2.W)      // [10:9]; 0 = matrix unit not configured
+  val fmt_hi = UInt(p(VTypeFmtBits).W)
   val altfmt = Bool()
   val vma = Bool()
   val vta = Bool()
@@ -757,7 +764,7 @@ class CSRFile(
     // CSR read rather than changing that internal representation.
     val read_vtype = {
       val vt = reg_vconfig.get.vtype
-      Cat(vt.vill, 0.U((xLen - 10).W), vt.altfmt, vt.vma, vt.vta, vt.vsew, vt.vlmul_sign, vt.vlmul_mag)
+      Cat(vt.vill, 0.U((xLen - 10 - p(VTypeFmtBits)).W), vt.fmt_hi, vt.altfmt, vt.vma, vt.vta, vt.vsew, vt.vlmul_sign, vt.vlmul_mag)
     }
     val read_mtype = {
       val vt = reg_vconfig.get.vtype
