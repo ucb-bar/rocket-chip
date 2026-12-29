@@ -760,8 +760,6 @@ class FPU(cfg: FPUParams)(implicit p: Parameters) extends FPUModule()(p) {
       id_ctrl.swap12 := false.B
       id_ctrl.toint := true.B
       id_ctrl.typeTagIn := I
-      // The whole register, NaN box included: the vector unit reads a narrow
-      // .vf operand as the canonical NaN unless its upper bits are all ones.
       id_ctrl.typeTagOut := D
     }
     when (v_decode.io.write_frd) { id_ctrl.wen := true.B }
